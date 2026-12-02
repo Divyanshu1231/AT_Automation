@@ -1,3 +1,4 @@
+import time
 """Form-filling logic for the Airtable *interface/shared form* (password protected).
 
 Built from the real DOM seen in screenshots:
@@ -166,7 +167,7 @@ async def form_submitted(page):
         if page.is_closed():
             return False
         body = (await page.locator("body").inner_text())[:3000]
-        if re.search(r"thank you|has been submitted|response (has been )?(recorded|submitted)|submit another|your response", body, re.I):
+        if re.search(r"thank you|has been submitted|response (has been )?(recorded|submitted)|submit another", body, re.I):
             return True
         # custom confirmation text: form questions gone AND the page still shows real, non-error content
         if await page.locator(CONTAINER).count() == 0 and len(body.strip()) > 20 \
@@ -368,9 +369,9 @@ async def upload(page, container, path):
             await container.get_by_text(re.compile("click to browse|drop files", re.I)).first.click()
         await (await fc.value).set_files(str(path))
     try:
-        await container.get_by_text(Path(path).name).first.wait_for(timeout=25000)
+        await container.get_by_text(Path(path).name).first.wait_for(timeout=10000)
     except Exception:
-        await page.wait_for_timeout(2500)
+        await page.wait_for_timeout(1000)
 
 
 async def missing_required(page):
@@ -452,9 +453,10 @@ async def fill_form(page, row, ui):
     """Fill the open form. Returns (filled_labels, warnings)."""
     containers = page.locator(CONTAINER)
     info = await containers.evaluate_all(SCAN_JS)
-    filled, warns = [], []
+    filled, warns, timings = [], [], []
     for it in info:
         label = it["label"]
+        _t = time.monotonic()
         key, aliases, exclude = match_rule(label)
         if key:
             value = resolve(key, aliases, exclude, row, ui)
@@ -502,6 +504,10 @@ async def fill_form(page, row, ui):
             else:
                 continue
             filled.append(label)
+            timings.append((time.monotonic() - _t, label))
         except Exception as e:
             warns.append(f"{label}: {str(e)[:120]}")
+            timings.append((time.monotonic() - _t, label))
+    slow = sorted(timings, reverse=True)[:3]
+    fill_form.last_timing = ", ".join(f"{l[:25]} {t:.0f}s" for t, l in slow)
     return filled, warns
