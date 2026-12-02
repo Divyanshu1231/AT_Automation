@@ -4,10 +4,10 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from playwright.async_api import async_playwright
-import pandas as pd, asyncio, uuid, re, shutil, os, base64, secrets
+import pandas as pd, asyncio, uuid, re, shutil, os, base64, secrets, json, hashlib
 from fastapi import Request, Response
 
-from filler import val, unlock, fill_form, missing_required, click_submit, CONTAINER
+from filler import val, unlock, fill_form, missing_required, click_submit, CONTAINER, resolve
 
 BASE = Path(__file__).parent
 (BASE / "uploads").mkdir(exist_ok=True)
@@ -16,6 +16,31 @@ app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 HEADLESS = os.getenv("HEADLESS", "0") == "1"        # Render/Docker: HEADLESS=1
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")        # protects the public URL (any username)
 JOBS = {}
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE / "uploads")))   # on Render set DATA_DIR=/data (persistent disk) so the ledger survives restarts
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LEDGER = DATA_DIR / "submitted_ledger.json"
+
+
+def _ledger():
+    try:
+        return set(json.loads(LEDGER.read_text(encoding="utf-8")))
+    except Exception:
+        return set()
+
+
+def _ledger_add(key):
+    try:
+        k = _ledger(); k.add(key)
+        LEDGER.write_text(json.dumps(sorted(k)), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _key(url, row, name):
+    mob = re.sub(r"\D", "", str(resolve("mobile", ["Mobile No", "Mobile", "Phone", "Contact Number"], None, row, {})))[-10:]
+    return hashlib.sha1(f"{url.split('?')[0]}|{name.lower().strip()}|{mob}".encode()).hexdigest()
+
+
 KEEP_OPEN = []   # browsers left open in "review" mode so the filled tabs are not closed
 
 
@@ -62,9 +87,14 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
     job = JOBS[jid]
     job["status"] = "running"
     pw = await async_playwright().start()
-    browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--mute-audio"])
-    async def new_ctx():
-        c = await browser.new_context(viewport={"width": 1280, "height": 900})
+    LEAN = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--disable-background-networking",
+            "--mute-audio", "--renderer-process-limit=1", "--disable-features=site-per-process,TranslateUI",
+            "--js-flags=--max-old-space-size=192"]
+
+    async def new_browser():
+        """A fresh Chromium per candidate: all its memory is returned to the OS when it is closed (prevents OOM restarts)."""
+        br = await pw.chromium.launch(headless=HEADLESS, args=LEAN)
+        c = await br.new_context(viewport={"width": 1280, "height": 900})
         if BLOCK_ASSETS:
             async def _block(route):
                 if route.request.resource_type in ("image", "media", "font"):
@@ -72,7 +102,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                 else:
                     await route.continue_()
             await c.route("**/*", _block)
-        return c
+        return br, c
 
     try:
         df = read_csv(path)
@@ -84,8 +114,13 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
 
         async def process(i, row):
             name = val(row, ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"], r"recruiter") or f"Row {i + 1}"
+            key = _key(url, row, name)
+            if submit and key in _ledger():
+                job["logs"].append(f"↷ {name}: skipped (already submitted earlier)")
+                job["done"] += 1
+                return
             async with sem:
-                ctx = await new_ctx()                        # fresh context per candidate -> memory is released afterwards
+                br, ctx = await new_browser()
                 page = await ctx.new_page()
                 keep_tab = not submit
                 t0 = asyncio.get_event_loop().time()
@@ -117,6 +152,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                         except Exception as e:
                             keep_tab = True
                             raise RuntimeError(f"{e} | " + note)
+                        _ledger_add(key)
                         job["logs"].append(f"✓ {name}: submitted (via {how}, {asyncio.get_event_loop().time() - t0:.0f}s) | {note}")
                     else:
                         job["logs"].append(f"✓ {name}: ready for review (tab left open) | {note}")
@@ -125,7 +161,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                     job["failed"] += 1
                     job["logs"].append(f"✗ {name}: {str(e)[:300]}")
                 finally:
-                    if not keep_tab:
+                    if not keep_tab or HEADLESS:             # on the server never leave a failed browser open (memory leak)
                         try:
                             if not HEADLESS:                 # visible mode: let the user see the thank-you page for a moment
                                 await page.wait_for_timeout(3000)
@@ -133,9 +169,11 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                         except Exception:
                             pass
                         try:
-                            await ctx.close()
+                            await br.close()
                         except Exception:
                             pass
+                    elif submit is False:
+                        KEEP_OPEN.append(br)
                     job["done"] += 1
 
         await asyncio.gather(*(process(i, row) for i, row in df.iterrows()))
@@ -145,10 +183,9 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         job["logs"].append(str(e))
     finally:
         if submit:
-            await browser.close()
             await pw.stop()
-        else:                       # review mode: keep window + tabs alive for manual checking
-            KEEP_OPEN.append((pw, browser))
+        else:                       # review mode: keep playwright alive so the open windows stay usable
+            KEEP_OPEN.append(pw)
 
 
 @app.post("/api/start")
