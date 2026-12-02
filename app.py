@@ -62,15 +62,18 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
     job = JOBS[jid]
     job["status"] = "running"
     pw = await async_playwright().start()
-    browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox", "--disable-dev-shm-usage"])
-    context = await browser.new_context(viewport={"width": 1280, "height": 900})
-    if BLOCK_ASSETS:
-        async def _block(route):
-            if route.request.resource_type in ("image", "media", "font"):
-                await route.abort()
-            else:
-                await route.continue_()
-        await context.route("**/*", _block)
+    browser = await pw.chromium.launch(headless=HEADLESS, args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions", "--disable-background-networking", "--mute-audio"])
+    async def new_ctx():
+        c = await browser.new_context(viewport={"width": 1280, "height": 900})
+        if BLOCK_ASSETS:
+            async def _block(route):
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await c.route("**/*", _block)
+        return c
+
     try:
         df = read_csv(path)
         n = CONCURRENCY if submit else 1                      # review mode keeps tabs open -> one by one
@@ -82,7 +85,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         async def process(i, row):
             name = val(row, ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"], r"recruiter") or f"Row {i + 1}"
             async with sem:
-                page = await context.new_page()              # one tab per candidate
+                ctx = await new_ctx()                        # fresh context per candidate -> memory is released afterwards
+                page = await ctx.new_page()
                 keep_tab = not submit
                 t0 = asyncio.get_event_loop().time()
                 try:
@@ -126,6 +130,10 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                             if not HEADLESS:                 # visible mode: let the user see the thank-you page for a moment
                                 await page.wait_for_timeout(3000)
                             await page.close()
+                        except Exception:
+                            pass
+                        try:
+                            await ctx.close()
                         except Exception:
                             pass
                     job["done"] += 1
