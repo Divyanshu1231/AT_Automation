@@ -161,14 +161,20 @@ async def dismiss_cookies(page):
 
 
 async def form_submitted(page):
-    """True once the form questions are gone or a thank-you message appears."""
+    """True ONLY when Airtable really shows a confirmation. Errors / crashed / blank pages are NOT success."""
     try:
-        if await page.locator(CONTAINER).count() == 0:
-            return True
+        if page.is_closed():
+            return False
         body = (await page.locator("body").inner_text())[:3000]
-        return bool(re.search(r"thank you|has been submitted|response (has been )?(recorded|submitted)|submit another", body, re.I))
+        if re.search(r"thank you|has been submitted|response (has been )?(recorded|submitted)|submit another|your response", body, re.I):
+            return True
+        # custom confirmation text: form questions gone AND the page still shows real, non-error content
+        if await page.locator(CONTAINER).count() == 0 and len(body.strip()) > 20 \
+                and not re.search(r"something went wrong|error|try again|crash|not found", body, re.I):
+            return True
+        return False
     except Exception:
-        return True      # page navigated away / context changed -> treat as submitted
+        return False      # page crashed / context lost -> do NOT claim success
 
 
 async def click_submit(page, debug_dir=None):
