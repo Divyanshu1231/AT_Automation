@@ -121,6 +121,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                 finally:
                     if not keep_tab:
                         try:
+                            if not HEADLESS:                 # visible mode: let the user see the thank-you page for a moment
+                                await page.wait_for_timeout(3000)
                             await page.close()
                         except Exception:
                             pass
