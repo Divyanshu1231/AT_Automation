@@ -457,6 +457,7 @@ async def fill_form(page, row, ui):
     for it in info:
         label = it["label"]
         _t = time.monotonic()
+        _cb = (ui or {}).get("progress")
         key, aliases, exclude = match_rule(label)
         if key:
             value = resolve(key, aliases, exclude, row, ui)
@@ -467,6 +468,8 @@ async def fill_form(page, row, ui):
                 warns.append(f'{label}: REQUIRED but no CSV value found (CSV columns: {", ".join(map(str, row.index))})')
             continue
         c = containers.nth(it["i"])
+        if _cb:
+            _cb(f"filling '{label[:30]}'")
         try:
             if it["file"]:
                 f = Path(value.strip().strip('"')).expanduser()
