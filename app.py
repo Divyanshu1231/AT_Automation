@@ -79,7 +79,22 @@ def read_csv(path):
     raise ValueError("Could not decode CSV (save it as UTF-8)")
 
 
-CONCURRENCY = max(1, int(os.getenv("CONCURRENCY", "2")))     # candidates filled at the same time
+def mem_limit_mb():
+    """Container RAM limit (cgroup v2/v1); None if unknown."""
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = Path(f).read_text().strip()
+            if v.isdigit() and int(v) < 1 << 50:
+                return int(v) // (1024 * 1024)
+        except Exception:
+            pass
+    return None
+
+
+MEM_MB = mem_limit_mb()
+_want = max(1, int(os.getenv("CONCURRENCY", "2")))
+# each headless Chromium needs ~600-700 MB with an Airtable page: never run more browsers than the RAM can hold
+CONCURRENCY = min(_want, max(1, (MEM_MB or 4096) // 900))
 JUNK = re.compile(r"transcend|segment\.(io|com)|google-analytics|googletagmanager|doubleclick|sentry|datadoghq|fullstory|hotjar|intercom|facebook\.net|linkedin\.com/px|clarity\.ms|mixpanel|amplitude|optimizely|stripe\.com|recaptcha", re.I)
 BLOCK_ASSETS = os.getenv("BLOCK_ASSETS", "1") == "1"          # skip images/fonts/media = faster page load
 
@@ -110,7 +125,9 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         df = read_csv(path)
         n = CONCURRENCY if submit else 1                      # review mode keeps tabs open -> one by one
         job["logs"].append(("Mode: AUTO-SUBMIT ON" if submit else "Mode: AUTO-SUBMIT OFF -> only fills, tabs stay open")
-                           + f" | {n} candidate(s) at a time")
+                           + f" | {n} candidate(s) at a time | server RAM {MEM_MB or '?'} MB")
+        if MEM_MB and MEM_MB < 1500:
+            job["logs"].append(f"⚠ Server has only {MEM_MB} MB RAM: running 1 at a time and it may still restart. Upgrade the Render plan to Standard (2 GB) or run locally.")
         ui = {"job": special, "recruiter": recname, "qualification": qual, "cv_dir": str(cv_dir) if cv_dir else ""}
         sem = asyncio.Semaphore(n)
 
