@@ -1,3 +1,91 @@
-const form=document.getElementById("form"),btn=document.getElementById("start");let timer;
-form.onsubmit=async e=>{e.preventDefault();btn.disabled=true;btn.textContent="Starting…";let d=new FormData(form);d.set("submit_records",document.getElementById("submitRecords").checked?"true":"false");try{let r=await fetch("/api/start",{method:"POST",body:d}),x=await r.json();if(!r.ok)throw Error(x.error);document.getElementById("progress").classList.remove("hidden");timer=setInterval(()=>poll(x.job_id),1000);poll(x.job_id)}catch(err){alert(err.message);btn.disabled=false;btn.textContent="Start filling forms"}};
-async function poll(id){let r=await fetch("/api/status/"+id),d=await r.json();document.getElementById("state").textContent=d.status;document.getElementById("count").textContent=`${d.done}/${d.total} · Success ${d.success} · Failed ${d.failed}`;document.getElementById("bar").style.width=(d.total?100*d.done/d.total:0)+"%";let l=document.getElementById("logs");l.textContent=d.logs.join("\n");l.scrollTop=l.scrollHeight;if(["completed","error"].includes(d.status)){clearInterval(timer);btn.disabled=false;btn.textContent="Start another CSV"}}
+const form = document.getElementById("form"), btn = document.getElementById("start");
+const $ = id => document.getElementById(id);
+let jobId = null, timer = null, fails = 0, busy = false;
+
+function setIdle() {
+  btn.disabled = false;
+  btn.textContent = "Start another CSV";
+}
+
+function stopPolling() {
+  clearTimeout(timer);
+  timer = null;
+  jobId = null;
+  try { localStorage.removeItem("at_job"); } catch (_) {}
+}
+
+function schedule(ms) {
+  clearTimeout(timer);
+  if (jobId) timer = setTimeout(poll, ms);
+}
+
+function render(d) {
+  $("state").textContent = d.status;
+  $("count").textContent = `${d.done}/${d.total} · Success ${d.success} · Failed ${d.failed}`;
+  $("bar").style.width = (d.total ? 100 * d.done / d.total : 0) + "%";
+  const l = $("logs");
+  const stick = l.scrollTop + l.clientHeight >= l.scrollHeight - 30;   // only auto-scroll if already at bottom
+  l.textContent = d.logs.join("\n");
+  if (stick) l.scrollTop = l.scrollHeight;
+}
+
+async function poll() {
+  if (!jobId || busy) return;
+  busy = true;
+  try {
+    const ctrl = new AbortController();
+    const to = setTimeout(() => ctrl.abort(), 15000);               // never hang forever
+    const r = await fetch("/api/status/" + jobId, { cache: "no-store", signal: ctrl.signal });
+    clearTimeout(to);
+    if (r.status === 404) {                                         // server restarted -> job lost
+      $("state").textContent = "lost";
+      $("logs").textContent += "\n⚠ Server restarted, so this job's progress was lost. Forms already submitted are kept; re-upload only the remaining candidates.";
+      stopPolling(); setIdle();
+      return;
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    fails = 0;
+    render(d);
+    if (["completed", "error"].includes(d.status)) { stopPolling(); setIdle(); return; }
+    schedule(1500);
+  } catch (err) {
+    fails++;                                                        // network sleep / server waking up: back off and retry quietly
+    $("state").textContent = `reconnecting… (${fails})`;
+    schedule(Math.min(2000 * fails, 15000));
+  } finally {
+    busy = false;
+  }
+}
+
+function track(id) {
+  jobId = id; fails = 0;
+  try { localStorage.setItem("at_job", id); } catch (_) {}
+  $("progress").classList.remove("hidden");
+  btn.disabled = true; btn.textContent = "Running…";
+  poll();
+}
+
+// when laptop wakes / tab comes back / internet returns -> poll immediately
+const wake = () => { if (jobId) { busy = false; fails = 0; schedule(0); } };
+document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
+window.addEventListener("online", wake);
+window.addEventListener("focus", wake);
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  btn.disabled = true; btn.textContent = "Starting…";
+  const d = new FormData(form);
+  d.set("submit_records", $("submitRecords").checked ? "true" : "false");
+  try {
+    const r = await fetch("/api/start", { method: "POST", body: d }), x = await r.json();
+    if (!r.ok) throw Error(x.error);
+    track(x.job_id);
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false; btn.textContent = "Start filling forms";
+  }
+};
+
+// page refreshed while a job was running -> resume
+try { const saved = localStorage.getItem("at_job"); if (saved) track(saved); } catch (_) {}
