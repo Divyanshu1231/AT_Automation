@@ -176,4 +176,5 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
 async def status(jid):
     if jid not in JOBS:
         return JSONResponse({"error": "Job not found"}, 404)
-    return JOBS[jid]
+    j = JOBS[jid]
+    return JSONResponse({**j, "logs": j["logs"][-300:]}, headers={"Cache-Control": "no-store"})
