@@ -80,6 +80,7 @@ def read_csv(path):
 
 
 CONCURRENCY = max(1, int(os.getenv("CONCURRENCY", "2")))     # candidates filled at the same time
+JUNK = re.compile(r"transcend|segment\.(io|com)|google-analytics|googletagmanager|doubleclick|sentry|datadoghq|fullstory|hotjar|intercom|facebook\.net|linkedin\.com/px|clarity\.ms|mixpanel|amplitude|optimizely|stripe\.com|recaptcha", re.I)
 BLOCK_ASSETS = os.getenv("BLOCK_ASSETS", "1") == "1"          # skip images/fonts/media = faster page load
 
 
@@ -97,7 +98,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         c = await br.new_context(viewport={"width": 1280, "height": 900})
         if BLOCK_ASSETS:
             async def _block(route):
-                if route.request.resource_type in ("image", "media", "font"):
+                r = route.request
+                if r.resource_type in ("image", "media", "font") or JUNK.search(r.url):
                     await route.abort()
                 else:
                     await route.continue_()
@@ -115,13 +117,19 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         async def process(i, row):
             name = val(row, ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"], r"recruiter") or f"Row {i + 1}"
             key = _key(url, row, name)
+            def step(msg):
+                job.setdefault("live", {})[name] = f"{msg} ({asyncio.get_event_loop().time() - t_start:.0f}s)"
+            t_start = asyncio.get_event_loop().time()
             if submit and key in _ledger():
                 job["logs"].append(f"↷ {name}: skipped (already submitted earlier)")
                 job["done"] += 1
                 return
             async with sem:
+                t_start = asyncio.get_event_loop().time()
+                step("starting browser")
                 br, ctx = await new_browser()
                 page = await ctx.new_page()
+                step("opening form")
                 keep_tab = not submit
                 t0 = asyncio.get_event_loop().time()
                 try:
@@ -135,7 +143,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                                 raise
                             await page.wait_for_timeout(1500)
                     t_load = asyncio.get_event_loop().time() - t0
-                    filled, warns = await fill_form(page, row, ui)
+                    step("form loaded, filling")
+                    filled, warns = await fill_form(page, row, {**ui, "progress": step})
                     t_fill = asyncio.get_event_loop().time() - t0 - t_load
                     missing = await missing_required(page)
                     note = f"{len(filled)} fields filled | load {t_load:.0f}s, fill {t_fill:.0f}s (slowest: {getattr(fill_form, 'last_timing', '')})"
@@ -147,6 +156,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                         if missing:
                             keep_tab = True
                             raise RuntimeError(note)
+                        step("clicking Submit")
                         try:
                             how = await click_submit(page, str(BASE / 'debug'))
                         except Exception as e:
@@ -161,6 +171,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                     job["failed"] += 1
                     job["logs"].append(f"✗ {name}: {str(e)[:300]}")
                 finally:
+                    job.get("live", {}).pop(name, None)
                     if not keep_tab or HEADLESS:             # on the server never leave a failed browser open (memory leak)
                         try:
                             if not HEADLESS:                 # visible mode: let the user see the thank-you page for a moment
@@ -226,4 +237,5 @@ async def status(jid):
     if jid not in JOBS:
         return JSONResponse({"error": "Job not found"}, 404)
     j = JOBS[jid]
-    return JSONResponse({**j, "logs": j["logs"][-300:]}, headers={"Cache-Control": "no-store"})
+    live = [f"⏳ {n}: {t}" for n, t in list(j.get("live", {}).items())]
+    return JSONResponse({**j, "live": None, "logs": j["logs"][-300:] + live}, headers={"Cache-Control": "no-store"})
