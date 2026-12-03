@@ -1,3 +1,4 @@
+import asyncio
 import time
 """Form-filling logic for the Airtable *interface/shared form* (password protected).
 
@@ -74,6 +75,7 @@ def clean_mobile(v):
         except Exception:
             pass
     v = re.sub(r"\.0+$", "", v)
+    v = re.sub(r"^\+?00(\d{1,3})[-\s]", r"+\1-", v.strip())      # +0091-93368... / 0091-93368... -> +91-93368...
     return v.strip()
 
 
@@ -97,6 +99,9 @@ def resolve(key, aliases, exclude, row, ui):
     v = (ui_v or csv_v) if UI_DEFAULTS.get(key) else (csv_v or ui_v)
     if key == "mobile":
         v = clean_mobile(v) or find_mobile(row)
+    if key == "email":
+        v = re.sub(r"\s+", "", v or "")
+        v = re.sub(r"@(gmail|yahoo|hotmail|outlook)\.co\.com$", r"@\1.com", v, flags=re.I)   # gmail.co.com -> gmail.com
     return v
 
 
@@ -361,6 +366,7 @@ async def pick_option(page, container, value):
 
 
 async def upload(page, container, path):
+    """Hand the file to Airtable (fast). Returns a coroutine-function that waits until the file name shows up."""
     inputs = container.locator("input[type=file]")
     if await inputs.count():
         await inputs.first.set_input_files(str(path))
@@ -368,10 +374,13 @@ async def upload(page, container, path):
         async with page.expect_file_chooser(timeout=8000) as fc:
             await container.get_by_text(re.compile("click to browse|drop files", re.I)).first.click()
         await (await fc.value).set_files(str(path))
-    try:
-        await container.get_by_text(Path(path).name).first.wait_for(timeout=10000)
-    except Exception:
-        await page.wait_for_timeout(1000)
+
+    async def wait_done():
+        try:
+            await container.get_by_text(Path(path).name).first.wait_for(timeout=12000)
+        except Exception:
+            await page.wait_for_timeout(1000)
+    return wait_done
 
 
 async def missing_required(page):
@@ -454,6 +463,8 @@ async def fill_form(page, row, ui):
     containers = page.locator(CONTAINER)
     info = await containers.evaluate_all(SCAN_JS)
     filled, warns, timings = [], [], []
+    pending = []                                   # uploads running in the background while other fields are filled
+    info = sorted(info, key=lambda x: not x["file"])   # file fields first -> uploads start immediately
     for it in info:
         label = it["label"]
         _t = time.monotonic()
@@ -480,7 +491,7 @@ async def fill_form(page, row, ui):
                 if not f.exists():
                     warns.append(f'{label}: file not found ({f})')
                     continue
-                await upload(page, c, f)
+                pending.append(await upload(page, c, f))
             elif it["combo"]:
                 if key == "qualification":
                     parts, missed = map_qualification(value)
@@ -511,6 +522,12 @@ async def fill_form(page, row, ui):
         except Exception as e:
             warns.append(f"{label}: {str(e)[:120]}")
             timings.append((time.monotonic() - _t, label))
+    if pending:
+        _t = time.monotonic()
+        if (ui or {}).get("progress"):
+            ui["progress"]("waiting for CV upload to finish")
+        await asyncio.gather(*(w() for w in pending), return_exceptions=True)
+        timings.append((time.monotonic() - _t, "upload wait"))
     slow = sorted(timings, reverse=True)[:3]
     fill_form.last_timing = ", ".join(f"{l[:25]} {t:.0f}s" for t, l in slow)
     return filled, warns
