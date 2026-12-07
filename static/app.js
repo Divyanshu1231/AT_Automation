@@ -21,7 +21,7 @@ function schedule(ms) {
 
 function render(d) {
   $("state").textContent = d.status;
-  $("count").textContent = `${d.done}/${d.total} · Success ${d.success} · Failed ${d.failed}`;
+  $("count").textContent = `${d.done}/${d.total} · Success ${d.success} · Failed ${d.failed}${d.skipped ? " · Skipped " + d.skipped : ""}`;
   $("bar").style.width = (d.total ? 100 * d.done / d.total : 0) + "%";
   const l = $("logs");
   const stick = l.scrollTop + l.clientHeight >= l.scrollHeight - 30;   // only auto-scroll if already at bottom
@@ -47,7 +47,7 @@ async function poll() {
     const d = await r.json();
     fails = 0;
     render(d);
-    if (["completed", "error"].includes(d.status)) { stopPolling(); setIdle(); return; }
+    if (["completed", "error", "interrupted"].includes(d.status)) { stopPolling(); setIdle(); return; }
     schedule(1500);
   } catch (err) {
     fails++;                                                        // network sleep / server waking up: back off and retry quietly
