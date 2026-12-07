@@ -7,7 +7,7 @@ from playwright.async_api import async_playwright
 import pandas as pd, asyncio, uuid, re, shutil, os, base64, secrets, json, hashlib
 from fastapi import Request, Response
 
-from filler import val, unlock, fill_form, missing_required, click_submit, CONTAINER, resolve
+from filler import val, unlock, fill_form, missing_required, click_submit, CONTAINER, resolve, get_mobile
 
 BASE = Path(__file__).parent
 (BASE / "uploads").mkdir(exist_ok=True)
@@ -95,6 +95,27 @@ MEM_MB = mem_limit_mb()
 _want = max(1, int(os.getenv("CONCURRENCY", "2")))
 # each headless Chromium needs ~600-700 MB with an Airtable page: never run more browsers than the RAM can hold
 CONCURRENCY = min(_want, max(1, (MEM_MB or 4096) // 900))
+_GLOBAL_SEM = None
+
+
+def global_sem():
+    """ONE pool of browser slots shared by every job (two people running at once must not double the Chromium count)."""
+    global _GLOBAL_SEM
+    if _GLOBAL_SEM is None:
+        _GLOBAL_SEM = asyncio.Semaphore(CONCURRENCY)
+    return _GLOBAL_SEM
+
+
+JOBS_DIR = DATA_DIR / "jobs"
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def save_job(jid):
+    try:
+        j = {k: v for k, v in JOBS[jid].items() if k != "live"}
+        (JOBS_DIR / f"{jid}.json").write_text(json.dumps(j), encoding="utf-8")
+    except Exception:
+        pass
 JUNK = re.compile(r"transcend|segment\.(io|com)|google-analytics|googletagmanager|doubleclick|sentry|datadoghq|fullstory|hotjar|intercom|facebook\.net|linkedin\.com/px|clarity\.ms|mixpanel|amplitude|optimizely|stripe\.com|recaptcha", re.I)
 BLOCK_ASSETS = os.getenv("BLOCK_ASSETS", "1") == "1"          # skip images/fonts/media = faster page load
 
@@ -129,10 +150,19 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         if MEM_MB and MEM_MB < 1500:
             job["logs"].append(f"⚠ Server has only {MEM_MB} MB RAM: running 1 at a time and it may still restart. Upgrade the Render plan to Standard (2 GB) or run locally.")
         ui = {"job": special, "recruiter": recname, "qualification": qual, "cv_dir": str(cv_dir) if cv_dir else ""}
-        sem = asyncio.Semaphore(n)
+        sem = global_sem() if submit else asyncio.Semaphore(1)
+        others = sum(1 for k, j in JOBS.items() if k != jid and j.get("status") == "running")
+        if others:
+            job["logs"].append(f"ℹ {others} other job(s) running: all jobs share {CONCURRENCY} browser slot(s), so yours waits its turn.")
 
         async def process(i, row):
             name = val(row, ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"], r"recruiter") or f"Row {i + 1}"
+            mob, mob_err = get_mobile(row)
+            if mob_err:                                       # foreign / invalid / missing number -> do not fill, do not submit
+                job["logs"].append(f"↷ {name}: SKIPPED - {mob_err}")
+                job["skipped"] = job.get("skipped", 0) + 1
+                job["done"] += 1
+                return
             key = _key(url, row, name)
             def step(msg):
                 job.setdefault("live", {})[name] = f"{msg} ({asyncio.get_event_loop().time() - t_start:.0f}s)"
@@ -141,6 +171,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                 job["logs"].append(f"↷ {name}: skipped (already submitted earlier)")
                 job["done"] += 1
                 return
+            t_start = asyncio.get_event_loop().time()
+            step("waiting for a free browser slot")
             async with sem:
                 t_start = asyncio.get_event_loop().time()
                 step("starting browser")
@@ -203,6 +235,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                     elif submit is False:
                         KEEP_OPEN.append(br)
                     job["done"] += 1
+                    save_job(jid)
 
         await asyncio.gather(*(process(i, row) for i, row in df.iterrows()))
         job["status"] = "completed"
@@ -210,6 +243,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         job["status"] = "error"
         job["logs"].append(str(e))
     finally:
+        save_job(jid)
         if submit:
             await pw.stop()
         else:                       # review mode: keep playwright alive so the open windows stay usable
@@ -252,7 +286,14 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
 @app.get("/api/status/{jid}")
 async def status(jid):
     if jid not in JOBS:
-        return JSONResponse({"error": "Job not found"}, 404)
+        f = JOBS_DIR / f"{re.sub(r'[^0-9a-f]', '', jid)}.json"
+        if not f.exists():
+            return JSONResponse({"error": "Job not found"}, 404)
+        j = json.loads(f.read_text(encoding="utf-8"))          # server restarted: show what was saved
+        if j.get("status") not in ("completed", "error"):
+            j["status"] = "interrupted"
+            j["logs"] = j.get("logs", []) + ["⚠ Server restarted during this job. Re-upload the SAME CSV: candidates already submitted are skipped automatically."]
+        return JSONResponse(j, headers={"Cache-Control": "no-store"})
     j = JOBS[jid]
     live = [f"⏳ {n}: {t}" for n, t in list(j.get("live", {}).items())]
     return JSONResponse({**j, "live": None, "logs": j["logs"][-300:] + live}, headers={"Cache-Control": "no-store"})
