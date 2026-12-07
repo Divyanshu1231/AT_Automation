@@ -93,12 +93,44 @@ def find_mobile(row):
     return ""
 
 
+MOBILE_ALIASES = ["Mobile No", "Mobile Number", "Mobile", "Phone Number", "Phone", "Contact Number", "Contact"]
+
+
+def parse_mobile(raw):
+    """Return (10_digit_number, None) for an Indian mobile, or ("", reason) for foreign / invalid / missing."""
+    s = clean_mobile(raw)
+    if not s:
+        return "", "no mobile number"
+    digits = re.sub(r"\D", "", s)
+    plus = s.startswith("+")
+    if s.startswith("00"):
+        plus, digits = True, digits[2:]
+    if plus:
+        if digits.startswith("91") and len(digits) == 12:
+            digits = digits[2:]
+        else:
+            return "", f"foreign number ({s})"
+    else:
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        elif len(digits) == 11 and digits.startswith("0"):
+            digits = digits[1:]
+    if not re.fullmatch(r"[6-9]\d{9}", digits):
+        return "", f"invalid mobile number ({s})"
+    return digits, None
+
+
+def get_mobile(row):
+    """(10_digit, error) for a CSV row."""
+    return parse_mobile(clean_mobile(val(row, MOBILE_ALIASES)) or find_mobile(row))
+
+
 def resolve(key, aliases, exclude, row, ui):
     csv_v = val(row, aliases, exclude)
     ui_v = (ui or {}).get(key, "")
     v = (ui_v or csv_v) if UI_DEFAULTS.get(key) else (csv_v or ui_v)
     if key == "mobile":
-        v = clean_mobile(v) or find_mobile(row)
+        v = parse_mobile(clean_mobile(v) or find_mobile(row))[0]      # only the 10-digit number goes into the form
     if key == "email":
         v = re.sub(r"\s+", "", v or "")
         v = re.sub(r"@(gmail|yahoo|hotmail|outlook)\.co\.com$", r"@\1.com", v, flags=re.I)   # gmail.co.com -> gmail.com
