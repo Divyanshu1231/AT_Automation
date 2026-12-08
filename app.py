@@ -16,6 +16,7 @@ app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 HEADLESS = os.getenv("HEADLESS", "0") == "1"        # Render/Docker: HEADLESS=1
 APP_PASSWORD = os.getenv("APP_PASSWORD", "")        # protects the public URL (any username)
 JOBS = {}
+TASKS = {}       # running asyncio tasks, so a job can be stopped
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE / "uploads")))   # on Render set DATA_DIR=/data (persistent disk) so the ledger survives restarts
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LEDGER = DATA_DIR / "submitted_ledger.json"
@@ -234,11 +235,15 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                             pass
                     elif submit is False:
                         KEEP_OPEN.append(br)
-                    job["done"] += 1
+                    if not job.get("stopping"):
+                        job["done"] += 1
                     save_job(jid)
 
         await asyncio.gather(*(process(i, row) for i, row in df.iterrows()))
         job["status"] = "completed"
+    except asyncio.CancelledError:
+        job["status"] = "stopped"
+        job["logs"].append("■ Stopped by user. Candidates already submitted are kept; re-upload the same CSV later to continue (done ones are skipped).")
     except Exception as e:
         job["status"] = "error"
         job["logs"].append(str(e))
@@ -277,10 +282,23 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
     if df.empty:
         return JSONResponse({"error": "CSV has no data rows"}, 400)
     JOBS[jid] = {"status": "queued", "total": len(df), "done": 0, "success": 0, "failed": 0, "logs": []}
-    asyncio.create_task(run_job(jid, path, form_url, form_password,
+    TASKS[jid] = asyncio.create_task(run_job(jid, path, form_url, form_password,
                                 "; ".join(j.strip() for j in job_titles if j.strip()) or specialization.strip(), recruiter_name.strip(),
                                 True, cv_dir, "; ".join(q.strip() for q in qualification if q.strip())))   # always auto-submit (UI checkbox ignored)
     return {"job_id": jid, "total": len(df)}
+
+
+@app.post("/api/stop/{jid}")
+async def stop(jid):
+    t, job = TASKS.get(jid), JOBS.get(jid)
+    if not job or not t:
+        return JSONResponse({"error": "Job not found"}, 404)
+    if t.done():
+        return {"status": job["status"]}
+    job["stopping"] = True
+    job["logs"].append("… stopping (closing browsers)")
+    t.cancel()
+    return {"status": "stopping"}
 
 
 @app.get("/api/status/{jid}")
