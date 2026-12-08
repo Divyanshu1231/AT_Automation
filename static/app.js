@@ -1,8 +1,19 @@
 const form = document.getElementById("form"), btn = document.getElementById("start");
 const $ = id => document.getElementById(id);
+const stopBtn = document.createElement("button");
+stopBtn.type = "button"; stopBtn.textContent = "■ Stop"; stopBtn.hidden = true;
+stopBtn.style.cssText = "margin:8px 0;padding:8px 18px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer";
+stopBtn.onclick = async () => {
+  if (!jobId || !confirm("Stop this job? Candidates already submitted stay submitted.")) return;
+  stopBtn.disabled = true; stopBtn.textContent = "Stopping…";
+  try { await fetch("/api/stop/" + jobId, { method: "POST" }); } catch (_) {}
+  schedule(0);
+};
+$("count").after(stopBtn);
 let jobId = null, timer = null, fails = 0, busy = false;
 
 function setIdle() {
+  stopBtn.hidden = true;
   btn.disabled = false;
   btn.textContent = "Start another CSV";
 }
@@ -47,7 +58,7 @@ async function poll() {
     const d = await r.json();
     fails = 0;
     render(d);
-    if (["completed", "error", "interrupted"].includes(d.status)) { stopPolling(); setIdle(); return; }
+    if (["completed", "error", "interrupted", "stopped"].includes(d.status)) { stopPolling(); setIdle(); return; }
     schedule(1500);
   } catch (err) {
     fails++;                                                        // network sleep / server waking up: back off and retry quietly
@@ -63,6 +74,7 @@ function track(id) {
   try { localStorage.setItem("at_job", id); } catch (_) {}
   $("progress").classList.remove("hidden");
   btn.disabled = true; btn.textContent = "Running…";
+  stopBtn.hidden = false; stopBtn.disabled = false; stopBtn.textContent = "■ Stop";
   poll();
 }
 
