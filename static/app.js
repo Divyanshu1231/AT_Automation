@@ -93,11 +93,19 @@ form.onsubmit = async e => {
     const r = await fetch("/api/start", { method: "POST", body: d }), x = await r.json();
     if (!r.ok) throw Error(x.error);
     track(x.job_id);
+    form.querySelectorAll('input[type=file]').forEach(i => { try { i.value = ""; } catch (_) {} });
   } catch (err) {
     alert(err.message);
     btn.disabled = false; btn.textContent = "Start filling forms";
   }
 };
+
+// optional "old CSV(s) already entered" field: those rows are skipped, only the new file's candidates are entered
+(function () {
+  const lab = document.createElement("label");
+  lab.innerHTML = 'Purani CSV (jo pehle ho chuki hai) <i>(optional - inke candidates skip honge)</i><input type="file" name="skip_files" accept=".csv" multiple>';
+  btn.before(lab);
+})();
 
 // page refreshed while a job was running -> resume
 try { const saved = localStorage.getItem("at_job"); if (saved) track(saved); } catch (_) {}
