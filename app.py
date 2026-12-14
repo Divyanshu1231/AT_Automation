@@ -37,6 +37,9 @@ def _ledger_add(key):
         pass
 
 
+NAME_ALIASES = ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"]
+
+
 def _key(url, row, name):
     mob = re.sub(r"\D", "", str(resolve("mobile", ["Mobile No", "Mobile", "Phone", "Contact Number"], None, row, {})))[-10:]
     return hashlib.sha1(f"{url.split('?')[0]}|{name.lower().strip()}|{mob}".encode()).hexdigest()
@@ -145,6 +148,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
 
     try:
         df = read_csv(path)
+        job["logs"].append(f"CSV: {job.get('csv_name', path.name)} | {len(df)} rows")
         n = CONCURRENCY if submit else 1                      # review mode keeps tabs open -> one by one
         job["logs"].append(("Mode: AUTO-SUBMIT ON" if submit else "Mode: AUTO-SUBMIT OFF -> only fills, tabs stay open")
                            + f" | {n} candidate(s) at a time | server RAM {MEM_MB or '?'} MB")
@@ -157,7 +161,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
             job["logs"].append(f"ℹ {others} other job(s) running: all jobs share {CONCURRENCY} browser slot(s), so yours waits its turn.")
 
         async def process(i, row):
-            name = val(row, ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"], r"recruiter") or f"Row {i + 1}"
+            name = val(row, NAME_ALIASES, r"recruiter") or f"Row {i + 1}"
             mob, mob_err = get_mobile(row)
             if mob_err:                                       # foreign / invalid / missing number -> do not fill, do not submit
                 job["logs"].append(f"↷ {name}: SKIPPED - {mob_err}")
@@ -258,7 +262,8 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
 @app.post("/api/start")
 async def start(form_url: str = Form(...), form_password: str = Form(...), specialization: str = Form(""),
                 recruiter_name: str = Form(""), submit_records: str = Form("false"), csv_file: UploadFile = File(...),
-                qualification: List[str] = Form(default=[]), job_titles: List[str] = Form(default=[]), cv_files: List[UploadFile] = File(default=[])):
+                qualification: List[str] = Form(default=[]), job_titles: List[str] = Form(default=[]), cv_files: List[UploadFile] = File(default=[]),
+                skip_files: List[UploadFile] = File(default=[])):
     if not form_url.startswith("https://airtable.com/"):
         return JSONResponse({"error": "Enter a valid Airtable form URL"}, 400)
     if not csv_file.filename.lower().endswith(".csv"):
@@ -281,7 +286,27 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
         return JSONResponse({"error": f"CSV read error: {e}"}, 400)
     if df.empty:
         return JSONResponse({"error": "CSV has no data rows"}, 400)
-    JOBS[jid] = {"status": "queued", "total": len(df), "done": 0, "success": 0, "failed": 0, "logs": []}
+    JOBS[jid] = {"status": "queued", "total": len(df), "done": 0, "success": 0, "failed": 0, "logs": [],
+                 "csv_name": Path(csv_file.filename).name}
+    marked = 0
+    for sf in [c for c in skip_files if c.filename]:             # old CSVs = "already done": remember them, never re-enter
+        try:
+            sp = BASE / "uploads" / (jid + "_skip_" + Path(sf.filename).name)
+            with sp.open("wb") as f:
+                shutil.copyfileobj(sf.file, f)
+            keys = set()
+            for i2, r2 in read_csv(sp).iterrows():
+                nm = val(r2, NAME_ALIASES, r"recruiter")
+                if nm and not get_mobile(r2)[1]:
+                    keys.add(_key(form_url, r2, nm))
+            if keys:
+                k = _ledger() | keys
+                LEDGER.write_text(json.dumps(sorted(k)), encoding="utf-8")
+                marked += len(keys)
+        except Exception as e:
+            JOBS[jid]["logs"].append(f"⚠ could not read skip file {sf.filename}: {e}")
+    if marked:
+        JOBS[jid]["logs"].append(f"ℹ {marked} candidates from the old CSV(s) marked as already done: they will be skipped.")
     TASKS[jid] = asyncio.create_task(run_job(jid, path, form_url, form_password,
                                 "; ".join(j.strip() for j in job_titles if j.strip()) or specialization.strip(), recruiter_name.strip(),
                                 True, cv_dir, "; ".join(q.strip() for q in qualification if q.strip())))   # always auto-submit (UI checkbox ignored)
