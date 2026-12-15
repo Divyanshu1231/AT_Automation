@@ -84,8 +84,20 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) wake
 window.addEventListener("online", wake);
 window.addEventListener("focus", wake);
 
+const errBox = document.createElement("p");
+errBox.hidden = true; errBox.style.cssText = "background:#fee2e2;color:#991b1b;padding:8px 12px;border-radius:8px;margin:8px 0;font-size:14px";
+btn.before(errBox);
+
+function clearPanel() {                      // never show an OLD job while a new file is starting
+  stopPolling();
+  $("progress").classList.add("hidden");
+  $("state").textContent = ""; $("logs").textContent = ""; $("count").textContent = ""; $("bar").style.width = "0%";
+  stopBtn.hidden = true; errBox.hidden = true;
+}
+
 form.onsubmit = async e => {
   e.preventDefault();
+  clearPanel();
   btn.disabled = true; btn.textContent = "Starting…";
   const d = new FormData(form);
   d.set("submit_records", $("submitRecords").checked ? "true" : "false");
@@ -93,8 +105,10 @@ form.onsubmit = async e => {
     const r = await fetch("/api/start", { method: "POST", body: d }), x = await r.json();
     if (!r.ok) throw Error(x.error);
     track(x.job_id);
+    $("logs").textContent = `File: ${x.csv} | ${x.total} rows | ${x.valid} with a valid mobile number`;
     form.querySelectorAll('input[type=file]').forEach(i => { try { i.value = ""; } catch (_) {} });
   } catch (err) {
+    errBox.textContent = "✗ " + err.message; errBox.hidden = false;
     alert(err.message);
     btn.disabled = false; btn.textContent = "Start filling forms";
   }
