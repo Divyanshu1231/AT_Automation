@@ -40,6 +40,17 @@ def _ledger_add(key):
 NAME_ALIASES = ["Name of Candidates", "Candidate Name", "Doctor Name", "Full Name", "Name"]
 
 
+SEEN = DATA_DIR / "seen_csvs.json"      # {file_hash: [candidate keys]} of every CSV uploaded so far
+SKIP = {}                                # job id -> keys that were already in an EARLIER (different) CSV
+
+
+def _seen():
+    try:
+        return json.loads(SEEN.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def _key(url, row, name):
     mob = re.sub(r"\D", "", str(resolve("mobile", ["Mobile No", "Mobile", "Phone", "Contact Number"], None, row, {})))[-10:]
     return hashlib.sha1(f"{url.split('?')[0]}|{name.lower().strip()}|{mob}".encode()).hexdigest()
@@ -172,6 +183,11 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
             def step(msg):
                 job.setdefault("live", {})[name] = f"{msg} ({asyncio.get_event_loop().time() - t_start:.0f}s)"
             t_start = asyncio.get_event_loop().time()
+            if submit and key in SKIP.get(jid, ()):
+                job["logs"].append(f"↷ {name}: skipped (already in an earlier CSV)")
+                job["done"] += 1
+                job["skipped"] = job.get("skipped", 0) + 1
+                return
             if submit and key in _ledger():
                 job["logs"].append(f"↷ {name}: skipped (already submitted earlier)")
                 job["done"] += 1
@@ -262,8 +278,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
 @app.post("/api/start")
 async def start(form_url: str = Form(...), form_password: str = Form(...), specialization: str = Form(""),
                 recruiter_name: str = Form(""), submit_records: str = Form("false"), csv_file: UploadFile = File(...),
-                qualification: List[str] = Form(default=[]), job_titles: List[str] = Form(default=[]), cv_files: List[UploadFile] = File(default=[]),
-                skip_files: List[UploadFile] = File(default=[])):
+                qualification: List[str] = Form(default=[]), job_titles: List[str] = Form(default=[]), cv_files: List[UploadFile] = File(default=[])):
     if not form_url.startswith("https://airtable.com/"):
         return JSONResponse({"error": "Enter a valid Airtable form URL"}, 400)
     if not csv_file.filename.lower().endswith(".csv"):
@@ -288,29 +303,63 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
         return JSONResponse({"error": "CSV has no data rows"}, 400)
     JOBS[jid] = {"status": "queued", "total": len(df), "done": 0, "success": 0, "failed": 0, "logs": [],
                  "csv_name": Path(csv_file.filename).name}
-    marked = 0
-    for sf in [c for c in skip_files if c.filename]:             # old CSVs = "already done": remember them, never re-enter
-        try:
-            sp = BASE / "uploads" / (jid + "_skip_" + Path(sf.filename).name)
-            with sp.open("wb") as f:
-                shutil.copyfileobj(sf.file, f)
-            keys = set()
-            for i2, r2 in read_csv(sp).iterrows():
-                nm = val(r2, NAME_ALIASES, r"recruiter")
-                if nm and not get_mobile(r2)[1]:
-                    keys.add(_key(form_url, r2, nm))
-            if keys:
-                k = _ledger() | keys
-                LEDGER.write_text(json.dumps(sorted(k)), encoding="utf-8")
-                marked += len(keys)
-        except Exception as e:
-            JOBS[jid]["logs"].append(f"⚠ could not read skip file {sf.filename}: {e}")
-    if marked:
-        JOBS[jid]["logs"].append(f"ℹ {marked} candidates from the old CSV(s) marked as already done: they will be skipped.")
+    # Automatic: candidates that were already in an EARLIER (different) CSV are not entered again.
+    # Re-uploading the very same file (to continue after a stop/restart) is NOT treated as "earlier".
+    fh = hashlib.sha1(path.read_bytes()).hexdigest()
+    cur = set()
+    for _, r2 in df.iterrows():
+        nm = val(r2, NAME_ALIASES, r"recruiter")
+        if nm and not get_mobile(r2)[1]:
+            cur.add(_key(form_url, r2, nm))
+    seen = _seen()
+    earlier = set().union(*[set(v) for h, v in seen.items() if h != fh]) if seen else set()
+    SKIP[jid] = cur & earlier
+    seen[fh] = sorted(cur)
+    try:
+        SEEN.write_text(json.dumps(seen), encoding="utf-8")
+    except Exception:
+        pass
+    if SKIP[jid]:
+        JOBS[jid]["logs"].append(f"ℹ {len(SKIP[jid])} candidate(s) were already in an earlier CSV: they will be skipped, only new ones are entered.")
     TASKS[jid] = asyncio.create_task(run_job(jid, path, form_url, form_password,
                                 "; ".join(j.strip() for j in job_titles if j.strip()) or specialization.strip(), recruiter_name.strip(),
                                 True, cv_dir, "; ".join(q.strip() for q in qualification if q.strip())))   # always auto-submit (UI checkbox ignored)
     return {"job_id": jid, "total": len(df)}
+
+
+@app.get("/api/jobs")
+async def jobs_overview():
+    running = [k for k, t in TASKS.items() if not t.done()]
+    return {"running": len(running), "ids": running}
+
+
+@app.post("/api/reset")
+async def reset(clear_memory: str = Form("false")):
+    """Stop EVERY running job, empty the queue and forget old job state/uploads. Optionally also forget the submitted-ledger."""
+    global _GLOBAL_SEM
+    n = 0
+    for jid, t in list(TASKS.items()):
+        if not t.done():
+            if jid in JOBS:
+                JOBS[jid]["stopping"] = True
+            t.cancel()
+            n += 1
+    await asyncio.sleep(1.0)                      # let cancelled jobs close their browsers
+    JOBS.clear()
+    TASKS.clear()
+    _GLOBAL_SEM = None                            # fresh browser slots
+    for f in JOBS_DIR.glob("*.json"):
+        f.unlink(missing_ok=True)
+    up = BASE / "uploads"
+    for f in up.glob("*.csv"):
+        f.unlink(missing_ok=True)
+    for d in up.glob("*_cv"):
+        shutil.rmtree(d, ignore_errors=True)
+    if clear_memory == "true":
+        LEDGER.unlink(missing_ok=True)
+        SEEN.unlink(missing_ok=True)
+    SKIP.clear()
+    return {"stopped": n, "memory_cleared": clear_memory == "true"}
 
 
 @app.post("/api/stop/{jid}")
