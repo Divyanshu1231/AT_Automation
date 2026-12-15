@@ -151,4 +151,13 @@ async function checkRunning() {
 checkRunning(); setInterval(checkRunning, 10000);
 
 // page refreshed while a job was running -> resume
-try { const saved = localStorage.getItem("at_job"); if (saved) track(saved); } catch (_) {}
+(async () => {                              // resume only a job that is STILL running; forget finished/stopped/lost ones silently
+  try {
+    const saved = localStorage.getItem("at_job");
+    if (!saved) return;
+    const r = await fetch("/api/status/" + saved, { cache: "no-store" });
+    const d = r.ok ? await r.json() : null;
+    if (d && !["completed", "error", "interrupted", "stopped"].includes(d.status)) track(saved);
+    else localStorage.removeItem("at_job");
+  } catch (_) {}
+})();
