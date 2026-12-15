@@ -82,7 +82,22 @@ async def healthz():
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
-    return (BASE / "templates/index.html").read_text(encoding="utf-8")
+    html = (BASE / "templates/index.html").read_text(encoding="utf-8")
+    for f in ("app.js", "style.css"):                 # ?v=<file time> -> browsers always fetch the newest file after a deploy
+        try:
+            v = int((BASE / "static" / f).stat().st_mtime)
+        except Exception:
+            v = 0
+        html = html.replace(f"/static/{f}", f"/static/{f}?v={v}")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+@app.middleware("http")
+async def no_stale_static(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/") and not request.url.path.endswith(".json"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 def read_csv(path):
@@ -159,7 +174,11 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
 
     try:
         df = read_csv(path)
-        job["logs"].append(f"CSV: {job.get('csv_name', path.name)} | {len(df)} rows")
+        persistent = os.path.ismount(str(DATA_DIR))
+        job["logs"].append(f"CSV: {job.get('csv_name', path.name)} | {len(df)} rows | skipped as earlier-CSV: {len(SKIP.get(jid, ()))}")
+        job["logs"].append(f"Memory: {len(_ledger())} submitted candidates, {len(_seen())} earlier CSV(s) remembered | persistent disk: {'YES' if persistent else 'NO'}")
+        if not persistent:
+            job["logs"].append("⚠ No persistent disk: every deploy/restart FORGETS old candidates, so an old CSV is entered again. Add a Render Disk (Mount path /data) and env DATA_DIR=/data.")
         n = CONCURRENCY if submit else 1                      # review mode keeps tabs open -> one by one
         job["logs"].append(("Mode: AUTO-SUBMIT ON" if submit else "Mode: AUTO-SUBMIT OFF -> only fills, tabs stay open")
                            + f" | {n} candidate(s) at a time | server RAM {MEM_MB or '?'} MB")
