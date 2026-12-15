@@ -287,6 +287,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
         job["status"] = "error"
         job["logs"].append(str(e))
     finally:
+        job["live"] = {}
         save_job(jid)
         if submit:
             await pw.stop()
@@ -320,8 +321,16 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
         return JSONResponse({"error": f"CSV read error: {e}"}, 400)
     if df.empty:
         return JSONResponse({"error": "CSV has no data rows"}, 400)
+    bad = [get_mobile(r)[1] for _, r in df.iterrows()]
+    n_ok = sum(1 for e in bad if not e)
+    if n_ok == 0:
+        why = next((e for e in bad if e), "no mobile number")
+        return JSONResponse({"error": f"Is CSV mein ek bhi valid Indian mobile number nahi hai ({len(df)} rows, e.g. {why}). "
+                                      f"Mobile No. form mein required hai. CSV ka phone column khali hai - export karte waqt numbers bhi nikalo."}, 400)
     JOBS[jid] = {"status": "queued", "total": len(df), "done": 0, "success": 0, "failed": 0, "logs": [],
                  "csv_name": Path(csv_file.filename).name}
+    if n_ok < len(df):
+        JOBS[jid]["logs"].append(f"ℹ {len(df) - n_ok} of {len(df)} rows have no valid 10-digit Indian mobile: they will be skipped.")
     # Automatic: candidates that were already in an EARLIER (different) CSV are not entered again.
     # Re-uploading the very same file (to continue after a stop/restart) is NOT treated as "earlier".
     fh = hashlib.sha1(path.read_bytes()).hexdigest()
