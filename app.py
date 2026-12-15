@@ -352,7 +352,7 @@ async def start(form_url: str = Form(...), form_password: str = Form(...), speci
     TASKS[jid] = asyncio.create_task(run_job(jid, path, form_url, form_password,
                                 "; ".join(j.strip() for j in job_titles if j.strip()) or specialization.strip(), recruiter_name.strip(),
                                 True, cv_dir, "; ".join(q.strip() for q in qualification if q.strip())))   # always auto-submit (UI checkbox ignored)
-    return {"job_id": jid, "total": len(df)}
+    return {"job_id": jid, "total": len(df), "valid": n_ok, "csv": Path(csv_file.filename).name}
 
 
 @app.get("/api/jobs")
