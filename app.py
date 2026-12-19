@@ -236,7 +236,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                     filled, warns = await fill_form(page, row, {**ui, "progress": step})
                     t_fill = asyncio.get_event_loop().time() - t0 - t_load
                     missing = await missing_required(page)
-                    note = f"{len(filled)} fields filled | load {t_load:.0f}s, fill {t_fill:.0f}s (slowest: {getattr(fill_form, 'last_timing', '')})"
+                    note = f"{len(filled)} fields filled | load {t_load:.0f}s, fill {t_fill:.0f}s (slowest: {getattr(fill_form, 'last_timing', '')}){' | kept pre-filled: ' + fill_form.last_kept if getattr(fill_form, 'last_kept', '') else ''}"
                     if warns:
                         note += " | ⚠ " + "; ".join(warns)
                     if missing:
