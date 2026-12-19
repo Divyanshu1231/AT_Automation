@@ -565,12 +565,18 @@ async def fill_form(page, row, ui):
             value = resolve(key, aliases, exclude, row, ui)
         else:   # unknown question: use a CSV column with the same name, if any
             value = val(row, [label]) if label else ""
-        if it.get("pre") and not it["file"]:
-            kept.append(label)                      # already filled before the automation (URL prefill / by hand): never overwrite
+        # Do not blindly skip a pre-selected combo. The Airtable UI can expose
+        # an empty/placeholder selection container, and the dashboard defaults
+        # (job/qualification) still need to be applied to the real form.
+        # Text fields that are genuinely pre-filled are kept unchanged.
+        if it.get("pre") and not it["file"] and not it["combo"]:
+            kept.append(label)
             continue
         if not value:
-            if it.get("req"):
-                warns.append(f'{label}: REQUIRED, no CSV column for it')
+            if it.get("pre") and it["combo"]:
+                kept.append(label)
+            elif it.get("req"):
+                warns.append(f'{label}: REQUIRED, no CSV column or dashboard default for it')
             continue
         c = containers.nth(it["i"])
         if _cb:
@@ -587,18 +593,42 @@ async def fill_form(page, row, ui):
                     continue
                 pending.append(await upload(page, c, f))
             elif it["combo"]:
+                # These Airtable questions are configured as multi-selects. Do not
+                # rely only on the presence of an existing <ul>: Airtable may not
+                # render that list until the first option is selected.
+                is_multi_target = key in ("job", "qualification") or it["multi"]
                 if key == "qualification":
                     parts, missed = map_qualification(value)
                     if missed:
                         warns.append(f'{label}: not in dropdown -> {", ".join(missed)}')
                 else:
-                    parts = split_multi(value) if it["multi"] else [value]
-                chips = await c.locator('[aria-label="Selected options"] li').all_inner_texts() if it["multi"] else []
-                have = {t.strip() for t in chips}
+                    parts = split_multi(value) if is_multi_target else [value]
+
+                def clean_chip(text):
+                    text = re.sub(r"\\s*[×x✕✖]\\s*$", "", str(text or ""), flags=re.I)
+                    return norm(text)
+
+                async def selected_values():
+                    # Airtable's selected multi-select values are rendered as li
+                    # elements under this accessible list.
+                    try:
+                        raw = await c.locator('[aria-label="Selected options"] li').all_inner_texts()
+                    except Exception:
+                        raw = []
+                    return {clean_chip(t) for t in raw if clean_chip(t)}
+
+                have = await selected_values()
                 for part in parts:
-                    if part.strip() in have:
-                        continue                       # exactly this option is already selected
-                    await pick_option(page, c, part)
+                    if clean_chip(part) in have:
+                        continue
+                    chosen = await pick_option(page, c, part)
+                    await page.wait_for_timeout(350)
+                    have = await selected_values()
+                    if clean_chip(part) not in have and clean_chip(chosen) not in have:
+                        raise RuntimeError(
+                            f'{label}: clicked "{part}" but Airtable did not show it as selected; '
+                            f'visible selections: {", ".join(sorted(have)) or "none"}'
+                        )
             elif it["text"]:
                 box = c.locator("textarea, input:not([type=file]):not([type=hidden])").first
                 await box.scroll_into_view_if_needed()
