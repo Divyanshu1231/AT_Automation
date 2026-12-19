@@ -324,7 +324,14 @@ async def click_submit(page, debug_dir=None):
             await page.screenshot(path=str(Path(debug_dir) / "submit_failed.png"), full_page=True)
         except Exception:
             pass
-    raise RuntimeError(f"Submit clicked ({', '.join(tried)}) but form not submitted. Page bottom says: {msg}")
+    bad = []
+    try:     # which fields does Airtable itself mark as invalid ("field is required" / "invalid")?
+        bad = await page.locator(CONTAINER).evaluate_all("""els => els.filter(e => /is required|invalid|must be|not valid/i.test(e.innerText || ''))
+            .map(e => ((e.innerText || '').split('\\n').map(x => x.trim()).filter(Boolean).find(l => l !== '*') || '?').slice(0, 40))""")
+    except Exception:
+        pass
+    who = ("INVALID/REQUIRED FIELD(S): " + ", ".join(bad) + " | ") if bad else ""
+    raise RuntimeError(f"{who}Submit clicked ({tried[0]}...) but form not submitted. Page bottom says: {msg[-160:]}")
 
 
 # ---------------------------------------------------------------- scanning
@@ -563,7 +570,7 @@ async def fill_form(page, row, ui):
             continue
         if not value:
             if it.get("req"):
-                warns.append(f'{label}: REQUIRED but no CSV value found (CSV columns: {", ".join(map(str, row.index))})')
+                warns.append(f'{label}: REQUIRED, no CSV column for it')
             continue
         c = containers.nth(it["i"])
         if _cb:
