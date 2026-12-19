@@ -250,7 +250,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                             how = await click_submit(page, str(BASE / 'debug'))
                         except Exception as e:
                             keep_tab = True
-                            raise RuntimeError(f"{e} | " + note)
+                            raise RuntimeError(f"{e} | " + note[:400])
                         _ledger_add(key)
                         job["logs"].append(f"✓ {name}: submitted (via {how}, {asyncio.get_event_loop().time() - t0:.0f}s) | {note}")
                     else:
@@ -258,7 +258,7 @@ async def run_job(jid, path, url, password, special, recname, submit, cv_dir=Non
                     job["success"] += 1
                 except Exception as e:
                     job["failed"] += 1
-                    job["logs"].append(f"✗ {name}: {str(e)[:300]}")
+                    job["logs"].append(f"✗ {name}: {str(e)[:900]}")
                 finally:
                     job.get("live", {}).pop(name, None)
                     if not keep_tab or HEADLESS:             # on the server never leave a failed browser open (memory leak)
