@@ -1,3 +1,4 @@
+import json
 import asyncio
 import time
 """Form-filling logic for the Airtable *interface/shared form* (password protected).
@@ -125,9 +126,58 @@ def get_mobile(row):
     return parse_mobile(clean_mobile(val(row, MOBILE_ALIASES)) or find_mobile(row))
 
 
+def _job_options():
+    try:
+        return set(json.loads((Path(__file__).parent / "static" / "job_options.json").read_text(encoding="utf-8")))
+    except Exception:
+        return set()
+
+
+JOB_OPTIONS = _job_options()
+# only clear words in the DESIGNATION count (never free text), and only if the option really exists in the form's list
+JOB_RULES = [(r"emergency|casualty", "EMERGENCY MEDICINE"), (r"patholog", "PATHOLOGY"), (r"ophthal", "OPHTHALMOLOGY"),
+             (r"dermat", "DERMATOLOGY"), (r"orthop", "Orthopaedics"), (r"radiolog", "Radiologist"),
+             (r"anaesth|anesth", "Anesthesialogist"), (r"gynae|gynec|obstet", "Gynaecologist"),
+             (r"family (physician|medicine)", "Family Medicine"), (r"psychiatr", "PSYCHIATRY"),
+             (r"nephrolog", "Nephrologist"), (r"neurolog", "NEUROLOGY"), (r"\bent\b|otorhino", "ENT"),
+             (r"cardiolog", "Clinical Cardiologist(Non Invasive )"), (r"^\s*medical officer", "Medical Officer")]
+
+
+def infer_job(row):
+    t = val(row, ["Current Designation", "Designation"]).lower()
+    for rx, opt in JOB_RULES:
+        if re.search(rx, t):
+            return opt if (not JOB_OPTIONS or opt in JOB_OPTIONS) else ""
+    return ""
+
+
+def clean_notice(v):
+    v = re.sub(r"^\s*Notice\s*:\s*", "", str(v or "").split("\u2022")[0]).strip()
+    return re.sub(r"^Typically available in\s*", "", v, flags=re.I).rstrip(". ").strip()
+
+
+def clean_qualification(v):
+    v = str(v or "").strip()
+    return "Others" if v.lower() == "other" else ("" if v.lower() in ("none", "nan", "-") else v)
+
+
+def preferred_city(row, fallback):
+    m = re.search(r"Preferred Location\s*:\s*(.+)$", val(row, ["Notice Period", "Notice"]))
+    loc = (m.group(1) if m else fallback) or ""
+    return re.sub(r"\bOther\s+", "", loc).strip()
+
+
 def resolve(key, aliases, exclude, row, ui):
     csv_v = val(row, aliases, exclude)
     ui_v = (ui or {}).get(key, "")
+    if key == "notice":
+        csv_v = clean_notice(csv_v)
+    elif key == "qualification":
+        csv_v = clean_qualification(csv_v)
+    elif key == "city":
+        csv_v = preferred_city(row, csv_v)
+    elif key == "job" and not csv_v:
+        csv_v = infer_job(row)
     v = (ui_v or csv_v) if UI_DEFAULTS.get(key) else (csv_v or ui_v)
     if key == "mobile":
         v = parse_mobile(clean_mobile(v) or find_mobile(row))[0]      # only the 10-digit number goes into the form
@@ -288,6 +338,8 @@ SCAN_JS = """els => els.map((el, i) => {
     combo: !!el.querySelector('[role=combobox]'),
     multi: !!el.querySelector('[aria-label="Selected options"]'),
     text: !!txt,
+    pre: el.querySelectorAll('[aria-label="Selected options"] li').length > 0
+         || !!(txt && (txt.value || '').trim()),
     req: /\\*/.test((lines[0]||'') + (lines[1]||'')) || !!el.querySelector('[aria-description*="Required" i]')
   };
 })"""
@@ -494,7 +546,7 @@ async def fill_form(page, row, ui):
     """Fill the open form. Returns (filled_labels, warnings)."""
     containers = page.locator(CONTAINER)
     info = await containers.evaluate_all(SCAN_JS)
-    filled, warns, timings = [], [], []
+    filled, warns, timings, kept = [], [], [], []
     pending = []                                   # uploads running in the background while other fields are filled
     info = sorted(info, key=lambda x: not x["file"])   # file fields first -> uploads start immediately
     for it in info:
@@ -506,6 +558,9 @@ async def fill_form(page, row, ui):
             value = resolve(key, aliases, exclude, row, ui)
         else:   # unknown question: use a CSV column with the same name, if any
             value = val(row, [label]) if label else ""
+        if it.get("pre") and not it["file"]:
+            kept.append(label)                      # already filled before the automation (URL prefill / by hand): never overwrite
+            continue
         if not value:
             if it.get("req"):
                 warns.append(f'{label}: REQUIRED but no CSV value found (CSV columns: {", ".join(map(str, row.index))})')
@@ -560,6 +615,7 @@ async def fill_form(page, row, ui):
             ui["progress"]("waiting for CV upload to finish")
         await asyncio.gather(*(w() for w in pending), return_exceptions=True)
         timings.append((time.monotonic() - _t, "upload wait"))
+    fill_form.last_kept = ", ".join(k[:25] for k in kept)
     slow = sorted(timings, reverse=True)[:3]
     fill_form.last_timing = ", ".join(f"{l[:25]} {t:.0f}s" for t, l in slow)
     return filled, warns
